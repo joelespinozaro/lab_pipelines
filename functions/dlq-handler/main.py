@@ -81,7 +81,7 @@ def on_dead_letter(cloud_event):
         record_attributes["_gcs_payload"] = raw_payload
 
     logging.info(json.dumps({"event": "db_connect_start", "source": source_uri}))
-    conn = psycopg2.connect(DATABASE_URL)
+    conn = psycopg2.connect(DATABASE_URL, connect_timeout=10)
     try:
         with conn, conn.cursor() as cur:
             cur.execute(

@@ -1,17 +1,13 @@
 """Consulta de similitud contra Qdrant usando embeddings de OpenAI.
 
-Ejecutar desde tu máquina local (con gcloud autenticado) para validar que los
-documentos quedaron indexados:
+Ejecutar desde la raíz del repo, con las variables cargadas (source variables.sh),
+para validar que los documentos quedaron indexados:
 
-    export QDRANT_URL=https://xxxx.us-east4-0.gcp.cloud.qdrant.io
-    export QDRANT_APIKEY=tu-api-key-de-qdrant-cloud
-    export OPENAI_API_KEY=sk-...
-    python3 scripts/query_qdrant.py "Cuál es el monto total facturado?"
+    python3 -m venv .venv && source .venv/bin/activate
+    pip install -r scripts/requirements.txt
+    python3 scripts/query_qdrant.py "¿Cuál es el monto total facturado?"
 
-Si no pasás query, se recorren varios ejemplos relacionados con facturas.
-
-Requisitos locales:
-    pip install openai qdrant-client
+Si no pasas una query, se recorren varios ejemplos relacionados con facturas.
 """
 
 import os

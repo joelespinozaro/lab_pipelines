@@ -23,6 +23,7 @@ from google.api_core import exceptions as gapi_exceptions
 from google.cloud import documentai_v1 as documentai
 from google.cloud import dlp_v2
 from google.cloud import storage
+import openai
 from openai import OpenAI
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, PointStruct, VectorParams
@@ -43,9 +44,23 @@ QDRANT_URL = os.environ["QDRANT_URL"]
 QDRANT_APIKEY = os.environ["QDRANT_APIKEY"]
 QDRANT_COLLECTION = os.environ.get("QDRANT_COLLECTION", "documents")
 EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "text-embedding-3-small")
-EMBEDDING_DIM = 1536                              # text-embedding-3-small = 1536
+# Dimensión del vector según el modelo (la colección se crea con este tamaño).
+EMBEDDING_DIMS = {"text-embedding-3-small": 1536, "text-embedding-3-large": 3072}
+EMBEDDING_DIM = EMBEDDING_DIMS.get(EMBEDDING_MODEL, 1536)
 
-DOCUMENT_EXTENSIONS = (".pdf", ".png", ".jpg", ".jpeg", ".tiff")
+# Extensión -> MIME type que Document AI espera.
+MIME_TYPES = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".tif": "image/tiff",
+    ".tiff": "image/tiff",
+}
+DOCUMENT_EXTENSIONS = tuple(MIME_TYPES)
+
+# Cloud DLP acepta hasta ~0,5 MB por request: enviamos el texto en tramos.
+DLP_SEGMENT_CHARS = 50_000
 
 # --- Clientes (se crean una vez por instancia) ----------------------------
 docai_client = documentai.DocumentProcessorServiceClient(
@@ -129,11 +144,7 @@ def handle_event(request):
                 {"event": "gcs_download_done", "source": source, "size_bytes": len(content)}
             )
         )
-        mime_type = (
-            "application/pdf"
-            if object_name.lower().endswith(".pdf")
-            else "image/png"
-        )
+        mime_type = MIME_TYPES[os.path.splitext(object_name.lower())[1]]
 
         # 2) Document AI (OCR + estructura)
         document = _process_with_docai(content, mime_type).document
@@ -249,18 +260,20 @@ def _text_from_layout(layout, full_text):
 # Cloud DLP
 # ==========================================================================
 def deidentify_text(text):
+    """Tokeniza la PII. Documentos largos se envían en tramos para no
+    superar el límite por request de DLP (antes se truncaba en silencio)."""
     if not text:
         return text
-    # DLP tiene límite de ~500KB por request; truncamos para el lab.
-    snippet = text[:50000]
-    request = {
-        "parent": DLP_PARENT,
-        "deidentify_config": DEIDENTIFY_CONFIG,
-        "inspect_config": {"info_types": INFO_TYPES},
-        "item": {"value": snippet},
-    }
-    response = dlp_client.deidentify_content(request=request)
-    return response.item.value
+    parts = []
+    for start in range(0, len(text), DLP_SEGMENT_CHARS):
+        request = {
+            "parent": DLP_PARENT,
+            "deidentify_config": DEIDENTIFY_CONFIG,
+            "inspect_config": {"info_types": INFO_TYPES},
+            "item": {"value": text[start:start + DLP_SEGMENT_CHARS]},
+        }
+        parts.append(dlp_client.deidentify_content(request=request).item.value)
+    return "".join(parts)
 
 
 # ==========================================================================
@@ -279,15 +292,25 @@ def chunk_text(text, chunk_size=800, overlap=100):
     return chunks
 
 
+# Solo errores transitorios: red, timeout, 429 y 5xx. Un 401 (key inválida)
+# es permanente y NO se reintenta aquí: sube de inmediato a handle_event.
+OPENAI_TRANSIENT_ERRORS = (
+    openai.APIConnectionError,  # incluye APITimeoutError
+    openai.RateLimitError,
+    openai.InternalServerError,
+)
+
+
 @retry(
     stop=stop_after_attempt(3),
     wait=wait_exponential(multiplier=1, min=2, max=20),
+    retry=retry_if_exception_type(OPENAI_TRANSIENT_ERRORS),
     reraise=True,
 )
 def embed(texts):
     """Genera embeddings con OpenAI. Una API key inválida produce un 401
-    (no transitorio): tenacity reintenta 3 veces, falla, y el error sube a
-    handle_event -> HTTP 500 -> reintentos de Pub/Sub -> DLQ."""
+    (no transitorio): no se reintenta, el error sube a handle_event ->
+    HTTP 500 -> reintentos de Pub/Sub -> DLQ."""
     resp = openai_client.embeddings.create(model=EMBEDDING_MODEL, input=texts)
     return [d.embedding for d in resp.data]
 
@@ -301,9 +324,12 @@ def embed_and_upsert(text, source):
         json.dumps({"event": "embed_start", "source": source, "n_chunks": len(chunks)})
     )
     vectors = embed(chunks)
+    # ID determinístico (source + índice de chunk): reprocesar el mismo
+    # documento sobrescribe sus puntos en vez de duplicarlos. Pub/Sub entrega
+    # "al menos una vez", así que el upsert tiene que ser idempotente.
     points = [
         PointStruct(
-            id=str(uuid.uuid4()),
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{source}#{i}")),
             vector=vec,
             payload={"text": chunk, "source": source, "chunk_idx": i},
         )
@@ -321,16 +347,20 @@ def _get_qdrant_client():
 
 
 def _ensure_collection(client):
-    collections = [c.name for c in client.get_collections().collections]
-    if QDRANT_COLLECTION not in collections:
+    if client.collection_exists(QDRANT_COLLECTION):
         logging.info(
-            json.dumps({"event": "qdrant_collection_create", "collection": QDRANT_COLLECTION})
+            json.dumps({"event": "qdrant_collection_exists", "collection": QDRANT_COLLECTION})
         )
+        return
+    logging.info(
+        json.dumps({"event": "qdrant_collection_create", "collection": QDRANT_COLLECTION})
+    )
+    try:
         client.create_collection(
             collection_name=QDRANT_COLLECTION,
             vectors_config=VectorParams(size=EMBEDDING_DIM, distance=Distance.COSINE),
         )
-    else:
-        logging.info(
-            json.dumps({"event": "qdrant_collection_exists", "collection": QDRANT_COLLECTION})
-        )
+    except Exception:  # noqa: BLE001
+        # Carga masiva: otra instancia pudo crearla en paralelo. Si ya existe, seguimos.
+        if not client.collection_exists(QDRANT_COLLECTION):
+            raise
